@@ -245,6 +245,16 @@ def process_talk_approved(
         persisted_recipients = {str(r).strip().lower() for r in persisted_state.get("recipients", []) if r}
         persisted_email_sent = bool(persisted_state.get("email_sent"))
 
+        def _repair_persisted_state_if_needed(email: str, norm_email: str, notified: bool) -> None:
+            if not notified:
+                mark_talk_email_sent(
+                    event_obj,
+                    submission_key,
+                    recipients=[email],
+                    veditor_talk_id=resolved_talk_id,
+                )
+                persisted_recipients.add(norm_email)
+
         for speaker in speakers:
             speaker_email = getattr(speaker, "email", None)
             speaker_pk = getattr(speaker, "pk", None) or getattr(speaker, "id", None)
@@ -258,16 +268,20 @@ def process_talk_approved(
             delivery_key = f"veditor:sent_review:{getattr(event_obj, 'id', '')}:{getattr(submission, 'id', '')}:{speaker_email}"
             claim_key = f"veditor:claiming_review:{getattr(event_obj, 'id', '')}:{getattr(submission, 'id', '')}:{speaker_email}"
             task_sent_key = f"veditor:task_delivery:{task_id_val}:{speaker_email}" if task_id_val else None
+            normalized_email = str(speaker_email).strip().lower()
+            already_notified = normalized_email in persisted_recipients or (persisted_email_sent and not persisted_recipients)
 
             # Prevent duplicate email to already-sent speaker on Celery task retry
             if task_sent_key and cache.get(task_sent_key):
+                _repair_persisted_state_if_needed(speaker_email, normalized_email, already_notified)
                 logger.info("Speaker review already dispatched for speaker_id=%s in current task run, skipping", speaker_pk)
                 skipped_recipients.append(speaker_email)
                 continue
 
-            already_notified = str(speaker_email).strip().lower() in persisted_recipients or (persisted_email_sent and not persisted_recipients)
             if not force:
                 if cache.get(delivery_key) or already_notified or not cache.add(claim_key, True, timeout=300):
+                    if cache.get(delivery_key):
+                        _repair_persisted_state_if_needed(speaker_email, normalized_email, already_notified)
                     logger.info("Speaker review already dispatched for speaker_id=%s, skipping", speaker_pk)
                     skipped_recipients.append(speaker_email)
                     continue

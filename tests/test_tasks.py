@@ -911,3 +911,42 @@ def test_process_talk_approved_atomic_claim_prevents_concurrent_duplicate(config
     assert result["sent_count"] == 0
     assert speaker_user.email in result["skipped"]
     mock_sso.assert_not_called()
+
+
+def test_process_talk_approved_repairs_persisted_state_after_post_delivery_db_error(configured_event, submission, speaker_user, mock_tasks_orm):
+    """Verify retry repairs missing persistent state without resending email after a post-delivery DatabaseError."""
+    from django.db import DatabaseError
+
+    configured_event.settings.set("speaker_email_mode", "automatic")
+
+    with (
+        patch("veditor.tasks.VEditorClient.request_sso_jwt", return_value="jwt-1"),
+        patch("veditor.tasks.mark_talk_email_sent", side_effect=DatabaseError("transient db error")),
+        pytest.raises(DatabaseError),
+    ):
+        process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+
+    assert len(mock_tasks_orm["queued_mails"]) == 1
+
+    from veditor.state import get_talk_email_state
+
+    assert not get_talk_email_state(configured_event, submission.code).get("email_sent")
+
+    with patch("veditor.tasks.VEditorClient.request_sso_jwt") as mock_sso:
+        retry_res = process_talk_approved(
+            event_id=configured_event.id,
+            talk_id="55",
+            external_id=submission.code,
+        )
+
+    assert retry_res["status"] == "skipped"
+    assert speaker_user.email in retry_res["skipped"]
+    assert len(mock_tasks_orm["queued_mails"]) == 1
+    mock_sso.assert_not_called()
+    repaired_state = get_talk_email_state(configured_event, submission.code)
+    assert repaired_state["email_sent"] is True
+    assert speaker_user.email in repaired_state["recipients"]
